@@ -1,0 +1,30 @@
+project_id = "fitmeai"
+
+[api]
+enabled = true
+port = 54321
+schemas = ["public", "graphql_public"]
+extra_search_path = ["public", "extensions"]
+max_rows = 1000
+
+[auth]
+enabled = true
+site_url = "io.supabase.fitmeai://login-callback"
+additional_redirect_urls = ["com.fitmeai.app://login-callback", "com.fitmeai.app://reset-callback"]
+enable_signup = true
+
+[storage]
+enabled = true
+file_size_limit = "10MiB"
+
+[functions.analyze-body-measurements]
+verify_jwt = true
+
+[functions.analyze-product-url]
+verify_jwt = true
+
+[functions.recommend-fit]
+verify_jwt = true
+
+[functions.delete-account]
+verify_jwt = true
