@@ -321,7 +321,7 @@ class ProductPageParser {
 
   String? _nonEmpty(String? v) {
     if (v == null) return null;
-    final t = v.trim();
+    final t = _decodeHtml(v);
     return t.isEmpty ? null : t;
   }
 
@@ -332,6 +332,7 @@ class ProductPageParser {
         .replaceAll('&#39;', "'")
         .replaceAll('&lt;', '<')
         .replaceAll('&gt;', '>')
+      .replaceAll('&nbsp;', ' ')
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
   }
