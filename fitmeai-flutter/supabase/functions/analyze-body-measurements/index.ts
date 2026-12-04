@@ -87,7 +87,158 @@ class ExternalHttpCvProvider implements BodyMeasurementProvider {
   }
 }
 
+/** Encode raw bytes as base64 (chunked so large photos do not overflow the stack). */
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+/** Accept a parsed measurement only when it is a finite number inside the sane range. */
+function validateCm(value: unknown, min: number, max: number): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max
+    ? value
+    : undefined;
+}
+
+/**
+ * Gemini vision provider: estimates body measurements from the front and
+ * side photographs using the Gemini multimodal model (gemini-2.5-flash).
+ * Configured strictly via the server-side environment secret:
+ *   GEMINI_API_KEY
+ * Never fabricates measurements: any API error, empty response, or
+ * unparseable output throws, and the handler surfaces the failure
+ * (status 'analysis_error' + requires_manual_entry) instead of guessing.
+ */
+class GeminiVisionProvider implements BodyMeasurementProvider {
+  readonly name = 'gemini_vision';
+  private readonly apiKey = Deno.env.get('GEMINI_API_KEY') ?? '';
+  private static readonly MODEL_URL =
+    'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
+
+  isConfigured(): boolean {
+    return this.apiKey.trim().length > 0;
+  }
+
+  async analyze(input: CvAnalysisInput): Promise<CvAnalysisOutput> {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 60_000);
+    try {
+      // 1. Download both photos as bytes (signed URLs are short-lived, server-side only)
+      const [frontBytes, sideBytes] = await Promise.all([
+        this.fetchImageBytes(input.frontPhotoSignedUrl, 'front', controller.signal),
+        this.fetchImageBytes(input.sidePhotoSignedUrl, 'side', controller.signal),
+      ]);
+
+      const weightLine = input.weightKg !== null
+        ? `The person's weight is ${input.weightKg} kg.`
+        : 'Weight is not known.';
+
+      const prompt = [
+        'You are a body measurement estimator for a clothing-fit app.',
+        `The person in these two full-body photographs (first: front view, second: side view) is ${input.heightCm} cm tall. ${weightLine}`,
+        'Use the known height as the real-world scale anchor to estimate the person\'s body measurements in centimetres.',
+        'Reply with strict JSON only, no other text, no markdown, in exactly this shape:',
+        '{"bust_cm": number, "waist_cm": number, "hips_cm": number, "shoulder_width_cm": number, "inseam_cm": number, "notes": string}',
+        'Use null for any measurement you cannot estimate reliably from the photos.',
+        'In "notes", write one short sentence about your uncertainty (for example which measurement is least certain and why).',
+      ].join('\n');
+
+      // 2. One request with both images + prompt. Key goes in the header, never the URL.
+      const res = await fetch(GeminiVisionProvider.MODEL_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': this.apiKey.trim(),
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                { inlineData: { mimeType: 'image/jpeg', data: bytesToBase64(frontBytes) } },
+                { inlineData: { mimeType: 'image/jpeg', data: bytesToBase64(sideBytes) } },
+                { text: prompt },
+              ],
+            },
+          ],
+          generationConfig: { responseMimeType: 'application/json' },
+        }),
+      });
+
+      if (!res.ok) {
+        const text = await res.text();
+        throw new Error(`Gemini API returned HTTP ${res.status}: ${text.slice(0, 200)}`);
+      }
+
+      const data = await res.json();
+      const text = (data.candidates?.[0]?.content?.parts ?? [])
+        .map((p: { text?: string }) => p.text ?? '')
+        .join('')
+        .trim();
+
+      if (!text) {
+        throw new Error('Gemini API returned no text in the response.');
+      }
+
+      // 3. Parse + validate. Out-of-range or non-numeric values become undefined, never invented.
+      const parsed = this.parseMeasurements(text);
+      const notes = typeof parsed.notes === 'string' && parsed.notes.trim().length > 0
+        ? parsed.notes.trim()
+        : 'AI estimates from photos; typically carry +/- 2-3 cm variance.';
+
+      return {
+        provider: this.name,
+        bustCm: validateCm(parsed.bust_cm, 50, 180),
+        waistCm: validateCm(parsed.waist_cm, 40, 170),
+        hipsCm: validateCm(parsed.hips_cm, 55, 190),
+        shoulderWidthCm: validateCm(parsed.shoulder_width_cm, 25, 70),
+        inseamCm: validateCm(parsed.inseam_cm, 45, 110),
+        uncertainty: { general: notes },
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  private async fetchImageBytes(url: string, label: string, signal: AbortSignal): Promise<Uint8Array> {
+    const res = await fetch(url, { signal });
+    if (!res.ok) {
+      throw new Error(`Could not download ${label} photo for analysis (HTTP ${res.status}).`);
+    }
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
+  private parseMeasurements(text: string): Record<string, unknown> {
+    const cleaned = text
+      .trim()
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```\s*$/i, '')
+      .trim();
+    try {
+      return JSON.parse(cleaned) as Record<string, unknown>;
+    } catch {
+      // Fall back to the first {...} block in case of surrounding prose.
+      const start = cleaned.indexOf('{');
+      const end = cleaned.lastIndexOf('}');
+      if (start >= 0 && end > start) {
+        try {
+          return JSON.parse(cleaned.slice(start, end + 1)) as Record<string, unknown>;
+        } catch {
+          // fall through to the error below
+        }
+      }
+      throw new Error('Gemini API response was not valid JSON.');
+    }
+  }
+}
+
 function getBodyMeasurementProvider(): BodyMeasurementProvider {
+  const gemini = new GeminiVisionProvider();
+  if (gemini.isConfigured()) return gemini;
   return new ExternalHttpCvProvider();
 }
 
