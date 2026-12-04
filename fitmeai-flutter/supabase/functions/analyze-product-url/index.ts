@@ -1,4 +1,5 @@
 import { serve } from 'https://deno.land/std@0.224.0/http/server.ts';
+import type { SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.49.1';
 import { corsHeaders, jsonResponse, requireAuth } from '../_shared/cors.ts';
 
 function isPrivateOrDisallowedHost(hostname: string): boolean {
@@ -214,6 +215,153 @@ function parseSizeChartTables(html: string): Array<Record<string, unknown>> {
   return parsedRows;
 }
 
+// ============================================================================
+// MASLA 2 (a) — Pre-loaded brand size-chart fallback.
+// When a store blocks the page fetch or loads its chart dynamically, the
+// function falls back to the verified chart stored in brand_size_charts
+// for that brand + category. It NEVER fabricates a chart: rows are
+// returned only when they exist in the table.
+// ============================================================================
+
+function brandFromHostname(hostname: string): string {
+  return hostname.toLowerCase().replace(/^www\./, '').split('.')[0] ?? '';
+}
+
+// Mechanical display-name derivation from the product URL slug, used only
+// in fallback paths where the page could not be read at all (so the card
+// does not show "Manual Entry Required" next to a real chart).
+// Examples: ".../limited-edition-printed-midi-dress-p08004856.html"
+//   -> "Limited Edition Printed Midi Dress".
+// Falls back to "<Brand> Women's Dress/Top" for unusable slugs.
+function deriveProductNameFromUrl(
+  parsedUrl: URL,
+  brand: string,
+  category: 'dress' | 'top',
+): string {
+  const segments = parsedUrl.pathname.split('/').filter(Boolean);
+  const last = segments[segments.length - 1] ?? '';
+  let rawSlug = last;
+  try {
+    rawSlug = decodeURIComponent(last);
+  } catch {
+    rawSlug = last;
+  }
+  const slug = rawSlug
+    .replace(/\.[a-z0-9]+$/i, '') // strip file extension, e.g. .html
+    .replace(/-p\d+$/i, '') // strip Zara-style product code suffix, e.g. -p08004856
+    .replace(/[_-]+/g, ' ')
+    .trim();
+  const brandLabel = brand
+    ? brand.charAt(0).toUpperCase() + brand.slice(1)
+    : 'Unknown Brand';
+  if (!slug || /^(dress|top|product|item)$/i.test(slug)) {
+    return `${brandLabel} ${category === 'dress' ? "Women's Dress" : "Women's Top"}`;
+  }
+  return slug
+    .split(' ')
+    .map((w) => (w ? w.charAt(0).toUpperCase() + w.slice(1) : w))
+    .join(' ');
+}
+
+async function lookupBrandSizeChart(
+  userClient: SupabaseClient,
+  brand: string,
+  category: 'dress' | 'top',
+): Promise<Array<Record<string, unknown>>> {
+  const normalizedBrand = brand.trim().toLowerCase();
+  if (!normalizedBrand) return [];
+  try {
+    const { data, error } = await userClient
+      .from('brand_size_charts')
+      .select(
+        'size_label, size_order, measurement_basis, bust_min_cm, bust_max_cm, waist_min_cm, waist_max_cm, hips_min_cm, hips_max_cm, shoulder_cm, garment_length_cm',
+      )
+      .eq('brand', normalizedBrand)
+      .eq('category', category)
+      .order('size_order', { ascending: true });
+    if (error || !data || data.length === 0) return [];
+    // Rows are shaped exactly like parseSizeChartTables() output.
+    // source 'extracted': product_size_charts only allows ('extracted',
+    // 'manual') and these rows were not typed in by the customer.
+    return (data as Array<Record<string, unknown>>).map((row, index) => ({
+      size_label: String(row.size_label ?? '').toUpperCase(),
+      size_order: typeof row.size_order === 'number' ? row.size_order : index,
+      measurement_basis: (row.measurement_basis as string | undefined) ?? 'body_chart',
+      bust_min_cm: row.bust_min_cm ?? null,
+      bust_max_cm: row.bust_max_cm ?? null,
+      waist_min_cm: row.waist_min_cm ?? null,
+      waist_max_cm: row.waist_max_cm ?? null,
+      hips_min_cm: row.hips_min_cm ?? null,
+      hips_max_cm: row.hips_max_cm ?? null,
+      shoulder_cm: row.shoulder_cm ?? null,
+      garment_length_cm: row.garment_length_cm ?? null,
+      source: 'extracted',
+    }));
+  } catch {
+    return [];
+  }
+}
+
+// Persists a product + its brand-database chart rows exactly like the
+// extracted path does, so the app and recommend-fit see the same shape.
+// Returns the product row, or null (caller falls back to the old
+// blocked response). A half-written product row is removed again.
+async function persistProductWithBrandChart(
+  userClient: SupabaseClient,
+  userId: string,
+  fields: {
+    sourceUrl: string;
+    canonicalUrl: string;
+    brand: string;
+    productName: string;
+    category: 'dress' | 'top';
+    extractionNotes: string;
+    robotsAllowed: boolean;
+  },
+  chartRows: Array<Record<string, unknown>>,
+): Promise<Record<string, unknown> | null> {
+  const { data: productRow, error: prodErr } = await userClient
+    .from('products')
+    .insert({
+      user_id: userId,
+      source_url: fields.sourceUrl,
+      canonical_url: fields.canonicalUrl,
+      brand: fields.brand,
+      product_name: fields.productName,
+      category: fields.category,
+      image_url: null,
+      fabric_composition: [],
+      fabric_stretch: 'unknown',
+      cut_fit: 'unknown',
+      available_sizes: chartRows.map((r) => String(r.size_label)),
+      extraction_status: 'complete',
+      extraction_notes: fields.extractionNotes,
+      robots_allowed: fields.robotsAllowed,
+    })
+    .select()
+    .single();
+  if (prodErr || !productRow) return null;
+
+  const { error: chartErr } = await userClient
+    .from('product_size_charts')
+    .insert(
+      chartRows.map((row) => ({
+        ...row,
+        product_id: (productRow as Record<string, unknown>).id,
+        user_id: userId,
+      })),
+    );
+  if (chartErr) {
+    await userClient
+      .from('products')
+      .delete()
+      .eq('id', (productRow as Record<string, unknown>).id)
+      .eq('user_id', userId);
+    return null;
+  }
+  return productRow as Record<string, unknown>;
+}
+
 serve(async (req: Request) => {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
@@ -252,6 +400,37 @@ serve(async (req: Request) => {
   // 1. Respect robots.txt
   const robots = await checkRobotsTxt(parsedUrl);
   if (!robots.allowed) {
+    // MASLA 2 (a): the store is never fetched, so using our own stored
+    // brand chart does not violate robots.txt — no site access happens.
+    const hostnameBrand = brandFromHostname(parsedUrl.hostname);
+    const dbChart = await lookupBrandSizeChart(userClient, hostnameBrand, categoryHint);
+    if (dbChart.length > 0) {
+      const notes =
+        `Size chart loaded from FitMeAI's verified brand chart database for ${hostnameBrand.toUpperCase()} (${categoryHint === 'dress' ? "women's dress" : "women's top"}). ` +
+        'The store does not allow automated access, so product details could not be read from the page.';
+      const productRow = await persistProductWithBrandChart(
+        userClient,
+        user.id,
+        {
+          sourceUrl: rawUrl,
+          canonicalUrl: parsedUrl.toString(),
+          brand: hostnameBrand,
+          productName: deriveProductNameFromUrl(parsedUrl, hostnameBrand, categoryHint),
+          category: categoryHint,
+          extractionNotes: notes,
+          robotsAllowed: false,
+        },
+        dbChart,
+      );
+      if (productRow) {
+        return jsonResponse({
+          product: productRow,
+          size_chart: dbChart,
+          extraction_status: 'complete',
+          extraction_notes: notes,
+        });
+      }
+    }
     return jsonResponse({
       extraction_status: 'blocked',
       robots_allowed: false,
@@ -281,6 +460,36 @@ serve(async (req: Request) => {
     clearTimeout(timer);
 
     if (pageRes.status === 403 || pageRes.status === 429 || pageRes.status === 401) {
+      // MASLA 2 (a): Zara's live failure — HTTP 403 with no page to read.
+      const hostnameBrand = brandFromHostname(parsedUrl.hostname);
+      const dbChart = await lookupBrandSizeChart(userClient, hostnameBrand, categoryHint);
+      if (dbChart.length > 0) {
+        const notes =
+          `Size chart loaded from FitMeAI's verified brand chart database for ${hostnameBrand.toUpperCase()} (${categoryHint === 'dress' ? "women's dress" : "women's top"}). ` +
+          `The store returned HTTP ${pageRes.status} (automated access restricted), so product details could not be read from the page.`;
+        const productRow = await persistProductWithBrandChart(
+          userClient,
+          user.id,
+          {
+            sourceUrl: rawUrl,
+            canonicalUrl: parsedUrl.toString(),
+            brand: hostnameBrand,
+            productName: deriveProductNameFromUrl(parsedUrl, hostnameBrand, categoryHint),
+            category: categoryHint,
+            extractionNotes: notes,
+            robotsAllowed: true,
+          },
+          dbChart,
+        );
+        if (productRow) {
+          return jsonResponse({
+            product: productRow,
+            size_chart: dbChart,
+            extraction_status: 'complete',
+            extraction_notes: notes,
+          });
+        }
+      }
       return jsonResponse({
         extraction_status: 'blocked',
         robots_allowed: true,
@@ -372,12 +581,26 @@ serve(async (req: Request) => {
     const category = detectCategory(`${productName} ${plainText.slice(0, 3000)}`, categoryHint);
     const { composition, stretch } = detectFabricAndStretch(plainText);
     const cutFit = detectCutFit(plainText);
-    const sizeChart = parseSizeChartTables(html);
+    let sizeChart = parseSizeChartTables(html);
+    // MASLA 2 (a): page fetched but no structured chart table in the HTML
+    // (many stores load charts dynamically) — fall back to the stored
+    // brand chart for the detected brand + category.
+    let chartFromBrandDb = false;
+    if (sizeChart.length === 0) {
+      const brandName = brand ?? brandFromHostname(parsedUrl.hostname);
+      const dbChart = await lookupBrandSizeChart(userClient, brandName, category);
+      if (dbChart.length > 0) {
+        sizeChart = dbChart;
+        chartFromBrandDb = true;
+      }
+    }
     const availableSizes = sizeChart.map((r) => String(r.size_label));
 
     const extractionStatus = sizeChart.length > 0 ? 'complete' : 'partial';
     const extractionNotes = sizeChart.length > 0
-      ? `Extracted ${sizeChart.length} size chart rows from product page.`
+      ? (chartFromBrandDb
+        ? `Size chart loaded from FitMeAI's verified brand chart database for ${(brand ?? brandFromHostname(parsedUrl.hostname)).toUpperCase()} (${category === 'dress' ? "women's dress" : "women's top"}). The product page did not include a structured size chart table.`
+        : `Extracted ${sizeChart.length} size chart rows from product page.`)
       : 'Product details retrieved, but no structured product-specific size chart table was found in the page HTML (many stores load charts dynamically). Please add the size chart manually before running fit analysis.';
 
     // Persist product & any extracted chart rows for this user
