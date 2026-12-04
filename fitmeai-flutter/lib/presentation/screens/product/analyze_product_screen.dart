@@ -332,10 +332,12 @@ class _ProductPreviewCard extends StatelessWidget {
                             label: product.category.label,
                             color: AppTheme.primaryPlum,
                           ),
+                          if (product.fabricStretch != FabricStretch.unknown)
                           StatusPill(
                             label: product.fabricStretch.label,
                             color: AppTheme.statusInfo,
                           ),
+                          if (product.cutFit != CutFit.unknown)
                           StatusPill(
                             label: product.cutFit.label,
                             color: AppTheme.accentGold,
