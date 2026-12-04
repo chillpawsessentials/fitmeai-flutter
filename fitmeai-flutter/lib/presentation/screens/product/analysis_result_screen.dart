@@ -78,7 +78,13 @@ class AnalysisResultScreen extends StatelessWidget {
                         ),
                         const SizedBox(height: 6),
                         Text(
-                          '${product.category.label} • ${product.fabricStretch.label} • ${product.cutFit.label}',
+                          [
+                            product.category.label,
+                            if (product.fabricStretch != FabricStretch.unknown)
+                            product.fabricStretch.label,
+                        if (product.cutFit != CutFit.unknown)
+                            product.cutFit.label,
+                            ].join(' • '),
                           style: Theme.of(context).textTheme.bodySmall,
                         ),
                       ],
