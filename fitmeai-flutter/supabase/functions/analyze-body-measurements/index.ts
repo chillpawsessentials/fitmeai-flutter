@@ -106,7 +106,7 @@ function validateCm(value: unknown, min: number, max: number): number | undefine
 
 /**
  * Gemini vision provider: estimates body measurements from the front and
- * side photographs using the Gemini multimodal model (gemini-2.5-flash).
+ * side photographs using the Gemini multimodal model (gemini-3.5-flash-lite).
  * Configured strictly via the server-side environment secret:
  *   GEMINI_API_KEY
  * Never fabricates measurements: any API error, empty response, or
@@ -117,7 +117,7 @@ class GeminiVisionProvider implements BodyMeasurementProvider {
   readonly name = 'gemini_vision';
   private readonly apiKey = Deno.env.get('GEMINI_API_KEY') ?? '';
   private static readonly MODEL_URL =
-    'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
+    'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent';
 
   isConfigured(): boolean {
     return this.apiKey.trim().length > 0;
