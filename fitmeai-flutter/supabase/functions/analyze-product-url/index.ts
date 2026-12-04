@@ -70,6 +70,7 @@ function decodeHtml(str: string): string {
     .replace(/&#39;/g, "'")
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -556,11 +557,18 @@ serve(async (req: Request) => {
 
     const ogTitle = extractMeta(html, 'og:title');
     const titleTagMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+    // A title that decodes to nothing (e.g. a bot-shell page titled "&nbsp;")
+    // must fall through to the next source, and finally to the URL slug name.
+    const cleanName = (v: string | null | undefined): string | null => {
+      if (!v) return null;
+      const d = decodeHtml(v);
+      return d ? d : null;
+    };
     const productName =
-      (typeof jsonLdProduct?.name === 'string' ? decodeHtml(jsonLdProduct.name) : null) ??
-      ogTitle ??
-      (titleTagMatch ? decodeHtml(titleTagMatch[1]) : null) ??
-      'Untitled Garment';
+      cleanName(typeof jsonLdProduct?.name === 'string' ? jsonLdProduct.name : null) ??
+      cleanName(ogTitle) ??
+      cleanName(titleTagMatch ? titleTagMatch[1] : null) ??
+      deriveProductNameFromUrl(parsedUrl, brandFromHostname(parsedUrl.hostname), categoryHint);
 
     let brand: string | null = null;
     if (jsonLdProduct?.brand) {
